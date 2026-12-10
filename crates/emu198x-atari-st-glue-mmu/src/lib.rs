@@ -52,7 +52,7 @@
 //!
 //! # Reference
 //!
-//! Atari ST documentation: Atari ST Internals (Gerits, Englisch and Bruckmann; Abacus Software, 1988), The Atari Compendium (Scott D. Sanders, Software Development Systems, 1994) and Atari Profibuch ST-STE-TT (SYBEX-Verlag). Facts
+//! Atari ST documentation: Atari ST Internals (Gerits, Englisch and Bruckmann; Abacus Software, 1988), The Atari Compendium (Scott D. Sanders, Software Development Systems, 1992) and Atari Profibuch ST-STE-TT (SYBEX-Verlag). Facts
 //! cross-checked against Hatari's `video.h`, `video.c` and `stMemory.c`
 //! (GPL-2, not used as a code source). The DRAM row/column rule is Christian
 //! Zietz's reverse-engineering of the MMU, which Hatari also documents.
