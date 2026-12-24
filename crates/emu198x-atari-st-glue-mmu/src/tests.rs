@@ -97,6 +97,35 @@ fn the_counter_reloads_three_lines_before_the_frame_ends() {
     assert_eq!(glue.read(0x209), Some(0x00));
 }
 
+/// With the bottom border open, vertical sync ends the display at cycle 22 of
+/// the third-last line. *Dark Side of the Spoon* (Unlimited Matricks, 1991)
+/// waits for the counter to move from the base, so it has to start there.
+#[test]
+fn vertical_sync_ends_a_display_with_the_bottom_border_open() {
+    let mut glue = GlueMmu::new(512 * K, 0);
+    glue.write(0x201, 0x07);
+    run_to(&mut glue, 262, 480);
+    glue.write(0x20A, 0x00);
+    run_to(&mut glue, 263, 20);
+    glue.write(0x20A, 0x02);
+    glue.take_fetch();
+
+    let mut fetched = Vec::new();
+    while glue.position().0 != 0 {
+        let line = glue.position().0;
+        glue.tick();
+        if glue.take_fetch().is_some() && fetched.last() != Some(&line) {
+            fetched.push(line);
+        }
+    }
+    assert_eq!(fetched, (263..=309).collect::<Vec<_>>());
+
+    run_to(&mut glue, 63, 0);
+    assert_eq!(glue.read(0x205), Some(0x07), "counter, high byte");
+    assert_eq!(glue.read(0x207), Some(0x00), "counter, middle byte");
+    assert_eq!(glue.read(0x209), Some(0x00), "counter, low byte");
+}
+
 #[test]
 fn hbl_ends_every_line_and_vbl_comes_once_a_frame() {
     let mut glue = GlueMmu::new(512 * K, 0);
@@ -249,7 +278,7 @@ fn the_vertical_borders_open_with_a_60_hz_moment_before_the_line() {
     };
     assert_eq!(displayed(&[]), 200);
     assert_eq!(displayed(&[33]), 229, "upper border");
-    assert_eq!(displayed(&[262]), 250, "lower border");
+    assert_eq!(displayed(&[262]), 247, "lower border, up to vertical sync");
 }
 
 #[test]
