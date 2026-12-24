@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3](https://github.com/emu198x/atari-st-glue-mmu/compare/emu198x-atari-st-glue-mmu-v0.1.2...emu198x-atari-st-glue-mmu-v0.1.3) - 2026-12-24
+
+### Added
+
+- open the borders when a program changes frequency mid-line
+
 ## [0.1.2] - 2026-11-30
 
 ### Changed
