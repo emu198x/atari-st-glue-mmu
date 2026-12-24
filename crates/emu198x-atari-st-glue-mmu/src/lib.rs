@@ -37,10 +37,12 @@
 //! - VBL: *Mindbomb* (The Lost Boys, 1990) starts from every power-on time
 //!   tried with it at 60 to 62, and from only some with it earlier or later.
 //!
-//! The video counter reloads from the base three lines before
-//! the end of the frame, at cycle 56. The timer B input follows display enable
-//! 24 cycles late, so the MFP's event counter counts the end of each displayed
-//! line where hardware sees it.
+//! Vertical sync starts three lines before the end of the frame. It ends the
+//! display at cycle 22 if a program has opened the bottom border ("ST STE
+//! Scanlines", AtariForumWiki), and the video counter reloads from the base at
+//! cycle 56 of the same line. The timer B input follows display enable 24 cycles
+//! late, so the MFP's event counter counts the end of each displayed line where
+//! hardware sees it.
 //!
 //! # Changing frequency or resolution mid-line
 //!
@@ -216,6 +218,8 @@ const WINDOW_DELAY: u16 = 4;
 const HBL_LEAD: u16 = 4;
 const VBL_CYCLE: u16 = 60;
 const COUNTER_RELOAD_CYCLE: u16 = 56;
+/// Cycle of the third-last line at which vertical sync ends the display.
+const VSYNC_CYCLE: u16 = 22;
 const TIMER_B_DELAY: u16 = 24;
 
 /// A bank size in bytes for a two-bit configuration field.
@@ -337,8 +341,13 @@ impl GlueMmu {
             self.vbl = true;
         }
         let lines = raster.frame.lines_per_frame();
-        if self.line == lines - 3 && self.cycle == COUNTER_RELOAD_CYCLE {
-            self.video_counter = self.video_base;
+        if self.line == lines - 3 {
+            if self.cycle == VSYNC_CYCLE {
+                raster.vertical = false;
+            }
+            if self.cycle == COUNTER_RELOAD_CYCLE {
+                self.video_counter = self.video_base;
+            }
         }
 
         let position = self.cycle + WINDOW_DELAY;
