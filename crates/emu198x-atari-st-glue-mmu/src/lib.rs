@@ -25,8 +25,19 @@
 //! | 60 Hz colour | 508 | 263 | 52–371 | 34–233 |
 //! | 71 Hz mono | 224 | 501 | 4–163 | 34–433 |
 //!
-//! The HBL pulse comes at the start of every line and the VBL pulse at cycle
-//! 64 of line 0. The video counter reloads from the base three lines before
+//! The HBL pulse comes 4 cycles before the end of every line and the VBL
+//! pulse at cycle 60 of line 0. "ST STE Scanlines" (AtariForumWiki) says each
+//! interrupt follows the end of its sync pulse but gives no cycle for it, so
+//! both come from programs that lock themselves to the display, run with the
+//! 68000's E clock wait modelled:
+//!
+//! - HBL: *Just Buggin'* (Alien Cracking Formation, 1992) needs it no more
+//!   than 4 cycles before the line starts, and *Cuddly Demos* (The Carebears,
+//!   1989) needs it at least 1 cycle before.
+//! - VBL: *Mindbomb* (The Lost Boys, 1990) starts from every power-on time
+//!   tried with it at 60 to 62, and from only some with it earlier or later.
+//!
+//! The video counter reloads from the base three lines before
 //! the end of the frame, at cycle 56. The timer B input follows display enable
 //! 24 cycles late, so the MFP's event counter counts the end of each displayed
 //! line where hardware sees it.
@@ -201,7 +212,9 @@ const HSYNC_LEAD: u16 = 50;
 const VERTICAL_LEAD: u16 = 10;
 /// Cycles from a test to display enable following it.
 const WINDOW_DELAY: u16 = 4;
-const VBL_CYCLE: u16 = 64;
+/// How long before the end of a line the HBL pulse comes.
+const HBL_LEAD: u16 = 4;
+const VBL_CYCLE: u16 = 60;
 const COUNTER_RELOAD_CYCLE: u16 = 56;
 const TIMER_B_DELAY: u16 = 24;
 
@@ -313,12 +326,12 @@ impl GlueMmu {
         raster.mono = raster.mono << 1 | (self.resolution >> 1 & 1);
         let selected = raster.selected();
 
-        if self.cycle == 0 {
+        if self.cycle == 0 && self.line == 0 {
+            raster.frame = selected;
+            raster.vertical = false;
+        }
+        if self.cycle == raster.line_cycles - HBL_LEAD {
             self.hbl = true;
-            if self.line == 0 {
-                raster.frame = selected;
-                raster.vertical = false;
-            }
         }
         if self.line == 0 && self.cycle == VBL_CYCLE {
             self.vbl = true;

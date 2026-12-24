@@ -98,13 +98,16 @@ fn the_counter_reloads_three_lines_before_the_frame_ends() {
 }
 
 #[test]
-fn hbl_comes_every_line_and_vbl_once_a_frame_at_cycle_64() {
+fn hbl_ends_every_line_and_vbl_comes_once_a_frame() {
     let mut glue = GlueMmu::new(512 * K, 0);
     let (mut hbls, mut vbls) = (0, 0);
     let mut vbl_at = None;
     for _ in 0..313 * 512 {
         glue.tick();
-        hbls += u32::from(glue.take_hbl());
+        if glue.take_hbl() {
+            hbls += 1;
+            assert_eq!(glue.position().1, 509);
+        }
         if glue.take_vbl() {
             vbls += 1;
             vbl_at = Some(glue.position());
@@ -112,8 +115,21 @@ fn hbl_comes_every_line_and_vbl_once_a_frame_at_cycle_64() {
     }
     assert_eq!(hbls, 313);
     assert_eq!(vbls, 1);
-    // Position is read after the tick, so the VBL cycle is one behind.
-    assert_eq!(vbl_at, Some((0, 65)));
+    // Position is read after the tick, so each pulse is one cycle behind it.
+    assert_eq!(vbl_at, Some((0, 61)));
+}
+
+#[test]
+fn hbl_follows_the_length_the_line_turns_out_to_be() {
+    // A 60 Hz line is four cycles shorter, so its HBL is four cycles earlier.
+    let mut glue = GlueMmu::new(512 * K, 0);
+    glue.write(0x20A, 0);
+    run_to(&mut glue, 1, 0);
+    glue.take_hbl();
+    while !glue.take_hbl() {
+        glue.tick();
+    }
+    assert_eq!(glue.position(), (1, 505));
 }
 
 #[test]
