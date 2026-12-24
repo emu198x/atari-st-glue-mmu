@@ -16,7 +16,10 @@ on the bus.
 - **GLUE:** the video timing. It models the 50 Hz and 60 Hz colour and 71 Hz
   monochrome line and frame lengths, sync, the display-enable window, the
   HBL and VBL interrupts, and the timer B input, which follows display enable
-  24 cycles late.
+  24 cycles late. It reads the frequency and resolution registers only at
+  fixed positions in the line, so changing them mid-line opens the borders and
+  makes the line lengths that sync scrolling uses. All four wakestates are
+  there; `set_wakestate` chooses one.
 - **MMU:** the RAM. It models the memory configuration register and its DRAM
   row and column mapping, the video base and counter with one video word
   fetched every four CPU cycles while the display is enabled, and the DMA
@@ -49,13 +52,16 @@ docs.rs.
 The tests are unit tests in
 [`src/tests.rs`](https://github.com/emu198x/atari-st-glue-mmu/blob/main/crates/emu198x-atari-st-glue-mmu/src/tests.rs).
 They cover the three frame shapes, the video fetch pattern, the counter
-reload, the HBL and VBL pulses, the timer B input delay, register read-back,
+reload, the HBL and VBL pulses, the timer B input delay, mid-line frequency
+and resolution changes in each wakestate, register read-back,
 and the DRAM mapping for matching and mismatched configurations. The test file
 carries no header naming a source.
 
 | Area | Checked against |
 |---|---|
 | Whole crate | The source says its facts come from Atari ST documentation and were cross-checked against Hatari's `video.h`, `video.c` and `stMemory.c`. Individual tests name no source. |
+| Mid-line changes and wakestates | "ST STE Scanlines" (AtariForumWiki, collected by Troed of SYNC, 2020): twelve line lengths its authors saw on real STs. The Atari ST machine also runs Troed's WSDETECT (2015), which tells the four wakestates apart on real hardware, and gets its published result for each. |
+| When the frame and line lengths are chosen | Atari's schematics for the later combined chip (ST-4081, "ST MCU / GLUE Combo", 1988, sheets 26, 27, 29 and 30), recovered by Christian Zietz |
 | DRAM row and column rule | Christian Zietz's reverse-engineering of the MMU, which the source says Hatari also documents |
 
 Hatari is an emulator, not a measurement of hardware. No test here compares
@@ -72,14 +78,18 @@ No accuracy bugs are open against this chip.
 
 ## Uncertainties
 
-Nothing is recorded as uncertain.
+- **The frame's length.** The schematics above are for the STE's chip. I have
+  assumed the ST's separate GLUE also chooses it as the frame starts.
+- **Which wakestate is typical.** A real ST starts in any of the four. This
+  crate starts in state 3 so that runs repeat.
 
 ## Not modelled
 
-- **Mid-line changes of frequency or resolution.** Border removal and other
-  overscan tricks need them. A change takes effect at the next line.
-- **The exact cycle at which the GLUE samples the sync register for the
-  vertical border.** A change takes effect at the next frame.
+- **Blanking and disturbed sync pulses.** A change that cancels or stretches a
+  sync pulse upsets a real monitor. Here it only affects the display window.
+- **The picture's shift of up to three pixels between wakestates.**
+- **Early GLUEs** that start the 50 Hz display 16 lines higher.
+- **The STE's version of the tests**, which allows for hardware scrolling.
 
 ## Reporting a difference from real hardware
 
