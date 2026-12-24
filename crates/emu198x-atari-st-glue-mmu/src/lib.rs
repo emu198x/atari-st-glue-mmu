@@ -23,15 +23,43 @@
 //! |---|---|---|---|---|
 //! | 50 Hz colour | 512 | 313 | 56–375 | 63–262 |
 //! | 60 Hz colour | 508 | 263 | 52–371 | 34–233 |
-//! | 71 Hz mono | 224 | 501 | 0–159 | 34–433 |
+//! | 71 Hz mono | 224 | 501 | 4–163 | 34–433 |
 //!
-//! The line length is chosen when a line starts, from the sync register's
-//! 50 Hz bit and the resolution (high resolution is the 71 Hz monitor's). The
-//! HBL pulse comes at the start of every line and the VBL pulse at cycle 64 of
-//! line 0. The video counter reloads from the base three lines before the end
-//! of the frame, at cycle 56. The timer B input follows display enable 24
-//! cycles late, so the MFP's event counter counts the end of each displayed
+//! The HBL pulse comes at the start of every line and the VBL pulse at cycle
+//! 64 of line 0. The video counter reloads from the base three lines before
+//! the end of the frame, at cycle 56. The timer B input follows display enable
+//! 24 cycles late, so the MFP's event counter counts the end of each displayed
 //! line where hardware sees it.
+//!
+//! # Changing frequency or resolution mid-line
+//!
+//! The GLUE does not follow a fixed window. It compares its counters with a
+//! position for each frequency, and tests the sync register (`$FF820A`) and
+//! resolution register (`$FF8260`) only at those positions. A program that
+//! changes them around a test makes the GLUE miss it, or pass one meant for
+//! another frequency. That opens the borders and makes the odd line lengths
+//! that sync scrolling is built from.
+//!
+//! | Position | If | Then |
+//! |---|---|---|
+//! | 4 | 71 Hz | display on |
+//! | 52 | 60 Hz | display on |
+//! | 54 | | the line's length: 508 at 60 Hz, 512 at 50 Hz, 224 at 71 Hz |
+//! | 56 | 50 Hz | display on |
+//! | 164 | 71 Hz | display off |
+//! | 372 | 60 Hz | display off |
+//! | 376 | 50 Hz | display off |
+//! | length − 50 | not 71 Hz | horizontal sync: display off |
+//! | length − 10 | | the vertical window, for the next line |
+//!
+//! These are the positions of "ST STE Scanlines" (AtariForumWiki, collected by
+//! Troed of SYNC, 2020), which counts from 8 cycles before cycle 0 here. The
+//! vertical window opens and closes at each frequency's own lines, tested the
+//! same way. The frame's length is chosen once, as the frame starts: Atari's
+//! schematics for the later combined chip (ST-4081, "ST MCU / GLUE Combo",
+//! 1988, sheets 26, 27, 29 and 30) load it into the vertical counter there.
+//!
+//! How late a write may come and still count depends on [`Wakestate`].
 //!
 //! # DRAM mapping
 //!
@@ -45,10 +73,12 @@
 //!
 //! # Not modelled
 //!
-//! - Mid-line changes of frequency or resolution (border removal and other
-//!   overscan tricks). They take effect at the next line.
-//! - The exact cycle the GLUE samples the sync register for the vertical
-//!   border. A change takes effect at the next frame.
+//! - Blanking, and the sync pulses' own shape. A change that cancels or
+//!   stretches a sync pulse disturbs a real monitor; here it only has its
+//!   effect on the display window.
+//! - The picture's shift of up to three pixels between wakestates.
+//! - Early GLUEs that start the 50 Hz display 16 lines higher.
+//! - The STE's version of these tests, which allows for hardware scrolling.
 //!
 //! # Reference
 //!
@@ -95,11 +125,82 @@ impl Frequency {
         match self {
             Self::Hz50 => (56, 376, 63, 263),
             Self::Hz60 => (52, 372, 34, 234),
-            Self::Hz71 => (0, 160, 34, 434),
+            Self::Hz71 => (4, 164, 34, 434),
         }
     }
 }
 
+/// How the GLUE's clock happened to line up with the MMU's at power-on. The two
+/// divide the same clock independently, so an ST starts in any of four states
+/// and stays there until it is switched off.
+///
+/// The state decides how late a register write still counts at a test. The
+/// numbers are the scene's, from "ST STE Scanlines" (AtariForumWiki). Programs
+/// that place writes on four-cycle boundaries behave alike in most of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Wakestate {
+    /// The earliest: sync and resolution writes by the test's position.
+    One,
+    /// The latest: sync writes 2 cycles after it, resolution writes 4.
+    Two,
+    /// Sync writes by the test's position, resolution writes 2 cycles after.
+    #[default]
+    Three,
+    /// Sync and resolution writes 2 cycles after the test's position.
+    Four,
+}
+
+impl Wakestate {
+    /// How long before the GLUE acts on a test it reads the sync and
+    /// resolution registers, in cycles.
+    fn latencies(self) -> (u32, u32) {
+        match self {
+            Self::One => (4, 4),
+            Self::Two => (2, 0),
+            Self::Three => (4, 2),
+            Self::Four => (2, 2),
+        }
+    }
+}
+
+/// Where the GLUE has got to in deciding a line and a frame. Opaque: a host
+/// that saves the machine keeps it with [`GlueMmu::raster_state`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RasterState {
+    wakestate: Wakestate,
+    /// The sync register's 50 Hz bit over the last cycles, newest in bit 0.
+    hz50: u8,
+    /// The resolution register's high-resolution bit, likewise.
+    mono: u8,
+    /// The horizontal window over the last cycles, newest in bit 0.
+    horizontal: u8,
+    vertical: bool,
+    line_cycles: u16,
+    frame: Frequency,
+}
+
+impl RasterState {
+    /// The frequency the GLUE sees selected at a test.
+    fn selected(&self) -> Frequency {
+        let (sync, resolution) = self.wakestate.latencies();
+        if self.mono >> resolution & 1 != 0 {
+            Frequency::Hz71
+        } else if self.hz50 >> sync & 1 != 0 {
+            Frequency::Hz50
+        } else {
+            Frequency::Hz60
+        }
+    }
+}
+
+/// Where in the line the GLUE chooses its length.
+const LINE_LENGTH_POSITION: u16 = 54;
+/// How long before the end of a line horizontal sync starts.
+const HSYNC_LEAD: u16 = 50;
+/// How long before the end of a line the vertical window is tested.
+const VERTICAL_LEAD: u16 = 10;
+/// Cycles from a test to display enable following it.
+const WINDOW_DELAY: u16 = 4;
 const VBL_CYCLE: u16 = 64;
 const COUNTER_RELOAD_CYCLE: u16 = 56;
 const TIMER_B_DELAY: u16 = 24;
@@ -145,6 +246,10 @@ pub struct GlueMmu {
     hbl: bool,
     vbl: bool,
     frames: u64,
+    /// `None` until the first cycle, or after restoring a state saved without
+    /// it: the registers are then taken to have held their values all line.
+    #[serde(skip)]
+    raster: Option<RasterState>,
 }
 
 impl GlueMmu {
@@ -169,6 +274,7 @@ impl GlueMmu {
             hbl: false,
             vbl: false,
             frames: 0,
+            raster: None,
         }
     }
 
@@ -202,34 +308,58 @@ impl GlueMmu {
     pub fn tick(&mut self) {
         // A fetch is this cycle's or nobody's.
         self.fetch = None;
+        let mut raster = self.raster.take().unwrap_or_else(|| self.steady_raster());
+        raster.hz50 = raster.hz50 << 1 | (self.sync >> 1 & 1);
+        raster.mono = raster.mono << 1 | (self.resolution >> 1 & 1);
+        let selected = raster.selected();
+
         if self.cycle == 0 {
-            self.frequency = if self.resolution & 2 != 0 {
-                Frequency::Hz71
-            } else if self.sync & 0x02 != 0 {
-                Frequency::Hz50
-            } else {
-                Frequency::Hz60
-            };
             self.hbl = true;
+            if self.line == 0 {
+                raster.frame = selected;
+                raster.vertical = false;
+            }
         }
-        let (de_start, de_end, first_line, end_line) = self.frequency.display_window();
-        let lines = self.frequency.lines_per_frame();
         if self.line == 0 && self.cycle == VBL_CYCLE {
             self.vbl = true;
         }
+        let lines = raster.frame.lines_per_frame();
         if self.line == lines - 3 && self.cycle == COUNTER_RELOAD_CYCLE {
             self.video_counter = self.video_base;
         }
-        self.display_enable =
-            (first_line..end_line).contains(&self.line) && (de_start..de_end).contains(&self.cycle);
-        if self.display_enable && (self.cycle - de_start).is_multiple_of(4) {
+
+        let position = self.cycle + WINDOW_DELAY;
+        if position == LINE_LENGTH_POSITION {
+            self.frequency = selected;
+            raster.line_cycles = selected.cycles_per_line();
+        }
+        let mut horizontal = raster.horizontal & 1 != 0;
+        let (on, off, first_line, end_line) = selected.display_window();
+        if position == on {
+            horizontal = true;
+        }
+        if position == off
+            || (position == raster.line_cycles - HSYNC_LEAD && selected != Frequency::Hz71)
+        {
+            horizontal = false;
+        }
+        if position == raster.line_cycles - VERTICAL_LEAD {
+            if self.line + 1 == first_line {
+                raster.vertical = true;
+            } else if self.line + 1 == end_line {
+                raster.vertical = false;
+            }
+        }
+        raster.horizontal = raster.horizontal << 1 | u8::from(horizontal);
+        self.display_enable = raster.vertical && raster.horizontal >> WINDOW_DELAY & 1 != 0;
+        if self.display_enable && self.cycle.is_multiple_of(4) {
             self.fetch = Some(self.video_counter);
             self.video_counter = (self.video_counter + 2) & 0x3F_FFFE;
         }
         self.de_history = self.de_history << 1 | u32::from(self.display_enable);
 
         self.cycle += 1;
-        if self.cycle >= self.frequency.cycles_per_line() {
+        if self.cycle >= raster.line_cycles {
             self.cycle = 0;
             self.line += 1;
             if self.line >= lines {
@@ -237,6 +367,51 @@ impl GlueMmu {
                 self.frames += 1;
             }
         }
+        self.raster = Some(raster);
+    }
+
+    /// The state after `self.cycle` cycles of a line on which nothing changed.
+    fn steady_raster(&self) -> RasterState {
+        let frequency = self.frequency;
+        let (on, off, first_line, end_line) = frequency.display_window();
+        // Bit `n` is the window `n` cycles before the last one ticked.
+        let horizontal = (0..8).fold(0, |bits, age| {
+            let position = (self.cycle + WINDOW_DELAY).checked_sub(age + 1);
+            let open = position.is_some_and(|position| (on..off).contains(&position));
+            bits | u8::from(open) << age
+        });
+        let decided = self.cycle + WINDOW_DELAY > frequency.cycles_per_line() - VERTICAL_LEAD;
+        let line = self.line + u16::from(decided);
+        RasterState {
+            wakestate: Wakestate::default(),
+            hz50: if self.sync & 2 != 0 { 0xFF } else { 0 },
+            mono: if self.resolution & 2 != 0 { 0xFF } else { 0 },
+            horizontal,
+            vertical: (first_line..end_line).contains(&line),
+            line_cycles: frequency.cycles_per_line(),
+            frame: frequency,
+        }
+    }
+
+    /// What a saved state needs beyond the serialised chip, or `None` when
+    /// nothing has changed lately and the rest of the chip implies it.
+    #[must_use]
+    pub fn raster_state(&self) -> Option<&RasterState> {
+        self.raster
+            .as_ref()
+            .filter(|raster| **raster != self.steady_raster())
+    }
+
+    /// Put back what [`Self::raster_state`] gave when the chip was saved.
+    pub fn set_raster_state(&mut self, raster: Option<RasterState>) {
+        self.raster = raster;
+    }
+
+    /// Choose how the GLUE and MMU lined up at power-on.
+    pub fn set_wakestate(&mut self, wakestate: Wakestate) {
+        let mut raster = self.raster.take().unwrap_or_else(|| self.steady_raster());
+        raster.wakestate = wakestate;
+        self.raster = Some(raster);
     }
 
     /// The display-enable line for the cycle just ticked.
@@ -266,7 +441,17 @@ impl GlueMmu {
         std::mem::take(&mut self.vbl)
     }
 
-    /// The timing in force on this line.
+    /// The timing the whole frame runs at: its number of lines, chosen as it
+    /// started.
+    #[must_use]
+    pub fn frame_frequency(&self) -> Frequency {
+        self.raster
+            .as_ref()
+            .map_or(self.frequency, |raster| raster.frame)
+    }
+
+    /// The timing that set the length of this line, or of the last one until
+    /// this one's is chosen.
     #[must_use]
     pub fn frequency(&self) -> Frequency {
         self.frequency

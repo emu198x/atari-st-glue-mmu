@@ -130,15 +130,160 @@ fn timer_b_input_lags_display_enable_by_24_cycles() {
     assert!(!glue.timer_b_input());
 }
 
-#[test]
-fn a_frequency_change_takes_effect_at_the_next_line() {
+/// Bytes fetched on a 50 Hz line of the display with these register writes,
+/// each made after the cycle before the given one.
+fn line_bytes(wakestate: Wakestate, writes: &[(u16, u16, u8)]) -> usize {
     let mut glue = GlueMmu::new(512 * K, 0);
-    run_to(&mut glue, 100, 10);
-    glue.write(0x20A, 0x00);
-    assert_eq!(glue.frequency(), Frequency::Hz50);
-    run_to(&mut glue, 101, 0);
-    glue.tick();
+    glue.set_wakestate(wakestate);
+    run_to(&mut glue, 99, 480);
+    let mut words = 0;
+    loop {
+        let (line, cycle) = glue.position();
+        for &(at, register, value) in writes {
+            let on_line = if at >= 480 { 99 } else { 100 };
+            if (line, cycle) == (on_line, at) {
+                match register {
+                    0x260 => glue.set_resolution(value),
+                    _ => assert!(glue.write(register, value)),
+                }
+            }
+        }
+        glue.tick();
+        words += usize::from(glue.take_fetch().is_some());
+        if glue.position() == (101, 0) {
+            return words * 2;
+        }
+    }
+}
+
+const SYNC: u16 = 0x20A;
+const RESOLUTION: u16 = 0x260;
+
+/// The line lengths of "ST STE Scanlines" (AtariForumWiki), which its authors
+/// saw on real STs. Writes sit 8 cycles before the positions it gives.
+#[test]
+fn register_changes_around_the_tests_make_the_known_line_lengths() {
+    let left = [(504, RESOLUTION, 2), (0, RESOLUTION, 0)];
+    let right = [(368, SYNC, 0), (376, SYNC, 2)];
+    let stop = [(156, RESOLUTION, 2), (164, RESOLUTION, 0)];
+    let start_60 = [(40, SYNC, 0), (46, SYNC, 2)];
+    let end_60 = [(360, SYNC, 0), (368, SYNC, 2)];
+    let never = [(48, SYNC, 0), (56, SYNC, 2)];
+    for (writes, bytes) in [
+        (vec![], 160),
+        (left.to_vec(), 186),
+        (right.to_vec(), 204),
+        ([left, right].concat(), 230),
+        (stop.to_vec(), 54),
+        ([left, stop].concat(), 80),
+        (start_60.to_vec(), 162),
+        (end_60.to_vec(), 158),
+        ([start_60, stop].concat(), 56),
+        ([start_60, right].concat(), 206),
+        ([left, end_60].concat(), 184),
+        (never.to_vec(), 0),
+    ] {
+        assert_eq!(line_bytes(Wakestate::Three, &writes), bytes, "{writes:?}");
+    }
+}
+
+#[test]
+fn the_wakestate_decides_how_late_a_write_counts() {
+    // Sync writes 0 and 2 cycles after the 60 Hz start, resolution writes 0, 2
+    // and 4 cycles after the 50 Hz end.
+    let sync = |late: u16| [(40, SYNC, 0), (44 + late, SYNC, 2)];
+    let high = |late: u16| [(368 + late, RESOLUTION, 2), (376 + late, RESOLUTION, 0)];
+    for (state, sync_counts, resolution_counts) in [
+        (Wakestate::One, [true, false], [true, false, false]),
+        (Wakestate::Two, [true, true], [true, true, true]),
+        (Wakestate::Three, [true, false], [true, true, false]),
+        (Wakestate::Four, [true, true], [true, true, false]),
+    ] {
+        for (late, counts) in [0u16, 2].into_iter().zip(sync_counts) {
+            let expected = if counts { 160 } else { 162 };
+            assert_eq!(line_bytes(state, &sync(late)), expected, "{state:?} {late}");
+        }
+        for (late, counts) in [0, 2, 4].into_iter().zip(resolution_counts) {
+            let expected = if counts { 204 } else { 160 };
+            assert_eq!(line_bytes(state, &high(late)), expected, "{state:?} {late}");
+        }
+    }
+}
+
+#[test]
+fn the_vertical_borders_open_with_a_60_hz_moment_before_the_line() {
+    let displayed = |changes: &[u16]| {
+        let mut glue = GlueMmu::new(512 * K, 0);
+        run_to(&mut glue, 1, 0);
+        let mut words = 0;
+        while glue.position() != (0, 0) {
+            let (line, cycle) = glue.position();
+            if changes.contains(&line) {
+                match cycle {
+                    480 => assert!(glue.write(SYNC, 0)),
+                    500 => assert!(glue.write(SYNC, 2)),
+                    _ => {}
+                }
+            }
+            glue.tick();
+            words += usize::from(glue.take_fetch().is_some());
+        }
+        assert_eq!(glue.frames(), 1, "the frame keeps its 313 lines");
+        words / 80
+    };
+    assert_eq!(displayed(&[]), 200);
+    assert_eq!(displayed(&[33]), 229, "upper border");
+    assert_eq!(displayed(&[262]), 250, "lower border");
+}
+
+#[test]
+fn a_line_takes_its_length_from_the_frequency_at_position_54() {
+    let mut glue = GlueMmu::new(512 * K, 0);
+    run_to(&mut glue, 100, 40);
+    glue.write(SYNC, 0);
+    run_to(&mut glue, 100, 60);
     assert_eq!(glue.frequency(), Frequency::Hz60);
+    assert_eq!(glue.frame_frequency(), Frequency::Hz50);
+    glue.write(SYNC, 2);
+    let start = (0..).take_while(|_| {
+        glue.tick();
+        glue.position().0 == 100
+    });
+    assert_eq!(60 + start.count() + 1, 508);
+}
+
+#[test]
+fn the_raster_state_is_only_needed_after_a_change() {
+    let mut glue = GlueMmu::new(512 * K, 0);
+    for _ in 0..313 * 512 * 2 {
+        glue.tick();
+        assert_eq!(glue.raster_state(), None, "{:?}", glue.position());
+    }
+    let restore = |glue: &GlueMmu| {
+        let json = serde_json::to_string(glue).expect("serde round trip");
+        let mut back: GlueMmu = serde_json::from_str(&json).expect("serde round trip");
+        back.set_raster_state(glue.raster_state().cloned());
+        back
+    };
+    // Save at every cycle around both switches of an opened right border.
+    run_to(&mut glue, 100, 360);
+    for _ in 0..160 {
+        match glue.position() {
+            (100, 368) => assert!(glue.write(SYNC, 0)),
+            (100, 376) => assert!(glue.write(SYNC, 2)),
+            _ => {}
+        }
+        let mut back = restore(&glue);
+        let mut original = glue.clone();
+        for _ in 0..600 {
+            original.tick();
+            back.tick();
+            let fetch = original.take_fetch();
+            assert_eq!(back.take_fetch(), fetch, "{:?}", glue.position());
+            assert_eq!(back.position(), original.position());
+        }
+        glue.tick();
+    }
 }
 
 #[test]
