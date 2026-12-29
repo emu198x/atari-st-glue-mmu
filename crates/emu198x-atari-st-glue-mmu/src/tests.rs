@@ -419,3 +419,148 @@ fn state_round_trips_through_serde() {
     let back: GlueMmu = serde_json::from_str(&json).expect("serde round trip");
     assert_eq!(back.position(), glue.position());
 }
+
+/// A small repeatable source of test values.
+#[derive(Clone)]
+struct Lottery(u32);
+
+impl Lottery {
+    fn draw(&mut self, below: u32) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        self.0 % below
+    }
+}
+
+/// Everything a host can see of the chip, and its history.
+fn visible(glue: &GlueMmu) -> String {
+    format!("{glue:?}")
+}
+
+/// Write the sync or resolution register the way border-opening programs do:
+/// mostly a moment at another timing, sometimes for good.
+fn meddle(glue: &mut GlueMmu, lottery: &mut Lottery) {
+    match lottery.draw(4) {
+        0 => {
+            glue.write(0x20A, 0x02);
+        }
+        1 => {
+            glue.write(0x20A, 0x00);
+        }
+        2 => glue.set_resolution(0),
+        _ => glue.set_resolution(lottery.draw(3) as u8),
+    }
+}
+
+#[test]
+fn steady_cycles_in_one_step_match_single_cycles() {
+    let mut lottery = Lottery(0x1234_5678);
+    let mut one_by_one = GlueMmu::new(512 * K, 0);
+    one_by_one.set_config(one_by_one.matching_config());
+    one_by_one.write(0x201, 0x3F);
+    one_by_one.write(0x203, 0xE0);
+    let mut in_steps = one_by_one.clone();
+    let (mut words, mut stepped) = (0, 0u32);
+    for turn in 0..400_000 {
+        // Long untouched spells, then frames full of register writes.
+        if turn % 100_000 > 40_000 && lottery.draw(12) == 0 {
+            meddle(&mut one_by_one, &mut lottery.clone());
+            meddle(&mut in_steps, &mut lottery);
+            lottery.draw(2);
+        }
+        let steady = in_steps.steady_cycles();
+        let cycles = steady.min(1 + lottery.draw(200)).max(1);
+        let enabled = in_steps.display_enable();
+        let start = in_steps.position().1;
+        let mut address = in_steps.video_counter();
+        for cycle in u32::from(start)..u32::from(start) + cycles {
+            one_by_one.tick();
+            if steady > 0 {
+                assert_eq!(one_by_one.display_enable(), enabled);
+                let expected = (enabled && cycle.is_multiple_of(4)).then_some(address);
+                assert_eq!(one_by_one.fetch, expected);
+                if expected.is_some() {
+                    address = (address + 2) & 0x3F_FFFE;
+                    words += 1;
+                }
+            }
+        }
+        if steady > 0 {
+            in_steps.run_steady(cycles);
+            stepped += cycles;
+        } else {
+            in_steps.tick();
+        }
+        assert_eq!(visible(&in_steps), visible(&one_by_one), "turn {turn}");
+    }
+    assert!(words > 10_000 && stepped > 1_000_000, "{words} {stepped}");
+}
+
+#[test]
+fn nothing_reaches_the_cpu_in_quiet_cycles() {
+    let mut lottery = Lottery(0x0BAD_CAFE);
+    let mut glue = GlueMmu::new(512 * K, 0);
+    glue.tick();
+    let (mut longest, mut longest_for_timer_b) = (0, 0);
+    for turn in 0..60_000 {
+        if turn % 20_000 > 8_000 && lottery.draw(6) == 0 {
+            meddle(&mut glue, &mut lottery);
+        }
+        let quiet = glue.quiet_cycles(false);
+        let timer_b_quiet = glue.quiet_cycles(true);
+        assert!(timer_b_quiet <= quiet);
+        longest = longest.max(quiet);
+        longest_for_timer_b = longest_for_timer_b.max(timer_b_quiet);
+        let (hbl, vbl) = (glue.hbl, glue.vbl);
+        let input = glue.timer_b_input();
+        let line = glue.position().0;
+        for cycle in 0..quiet {
+            glue.tick();
+            assert_eq!(
+                (glue.hbl, glue.vbl),
+                (hbl, vbl),
+                "turn {turn} cycle {cycle}"
+            );
+            assert!(cycle + 1 == quiet || glue.position().0 == line);
+            if cycle < timer_b_quiet {
+                assert_eq!(glue.timer_b_input(), input, "turn {turn} cycle {cycle}");
+            }
+        }
+        glue.take_hbl();
+        glue.take_vbl();
+        for _ in 0..1 + lottery.draw(8) {
+            glue.tick();
+        }
+    }
+    assert!(
+        longest > 440 && longest_for_timer_b > 100,
+        "{longest} {longest_for_timer_b}"
+    );
+}
+
+#[test]
+fn may_fetch_covers_every_word_fetched() {
+    let mut lottery = Lottery(0x5EED_5EED);
+    for config in [0x04, 0x00, 0x05] {
+        let mut glue = GlueMmu::new(512 * K, 0);
+        glue.set_config(config);
+        let mut refused = 0;
+        for _ in 0..4_000 {
+            if lottery.draw(64) == 0 {
+                glue.write(0x203, lottery.draw(256) as u8);
+            }
+            let cycles = 1 + lottery.draw(400);
+            let before = glue.clone();
+            for _ in 0..cycles {
+                glue.tick();
+                if let Some(address) = glue.take_fetch() {
+                    assert!(before.may_fetch(address, cycles));
+                    assert!(before.may_fetch(address | 1, cycles));
+                }
+            }
+            refused += u32::from(!before.may_fetch(lottery.draw(0x8_0000), cycles));
+        }
+        assert_eq!(refused > 3_000, config == 0x04, "{refused}");
+    }
+}

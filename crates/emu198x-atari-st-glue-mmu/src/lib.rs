@@ -221,6 +221,15 @@ const COUNTER_RELOAD_CYCLE: u16 = 56;
 /// Cycle of the third-last line at which vertical sync ends the display.
 const VSYNC_CYCLE: u16 = 22;
 const TIMER_B_DELAY: u16 = 24;
+/// Every position in a line at which the GLUE could test or change anything,
+/// whichever timing is selected.
+const TEST_POSITIONS: [u16; 19] = [
+    4, 26, 52, 54, 56, 60, 64, 164, 174, 214, 224, 372, 376, 458, 462, 498, 502, 508, 512,
+];
+/// Every position in a line at which display enable could change, whichever
+/// timing is selected: the windows' ends, horizontal sync, the vertical window's
+/// test and the cycles that close it.
+const WINDOW_POSITIONS: [u16; 13] = [4, 26, 52, 56, 164, 174, 214, 372, 376, 458, 462, 498, 502];
 
 /// A bank size in bytes for a two-bit configuration field.
 fn bank_size(field: u8) -> u32 {
@@ -390,6 +399,128 @@ impl GlueMmu {
             }
         }
         self.raster = Some(raster);
+    }
+
+    /// How many cycles can pass before one could bring an HBL or VBL pulse or
+    /// the end of a line, if the host writes no register. With `timer_b`, also
+    /// before [`Self::timer_b_input`] could change.
+    #[must_use]
+    pub fn quiet_cycles(&self, timer_b: bool) -> u32 {
+        let Some(raster) = &self.raster else {
+            return 0;
+        };
+        let cycle = self.cycle;
+        // Until the GLUE chooses this line's length, it has the last one's.
+        let mut end = if cycle + WINDOW_DELAY <= LINE_LENGTH_POSITION {
+            LINE_LENGTH_POSITION - WINDOW_DELAY + 1
+        } else if cycle <= raster.line_cycles - HBL_LEAD {
+            raster.line_cycles - HBL_LEAD
+        } else {
+            raster.line_cycles
+        };
+        if self.line == 0 && cycle <= VBL_CYCLE {
+            end = end.min(VBL_CYCLE);
+        }
+        let quiet = u32::from(end - cycle);
+        if !timer_b {
+            return quiet;
+        }
+        // The input is display enable as it was, so its next changes are
+        // already in the history. Bit `TIMER_B_DELAY` is the input now.
+        let recent = self.de_history << (31 - TIMER_B_DELAY);
+        let steady = if recent >> 31 != 0 {
+            recent.leading_ones()
+        } else {
+            recent.leading_zeros()
+        };
+        if steady <= u32::from(TIMER_B_DELAY) {
+            return quiet.min(steady - 1);
+        }
+        if raster.horizontal != 0 && raster.horizontal != 0xFF {
+            // The window has just moved, and display enable is about to.
+            return quiet.min(u32::from(TIMER_B_DELAY));
+        }
+        let position = cycle + WINDOW_DELAY;
+        let next = WINDOW_POSITIONS
+            .into_iter()
+            .find(|&at| at >= position)
+            .map_or(quiet, |at| u32::from(at - position));
+        quiet.min(next + u32::from(TIMER_B_DELAY))
+    }
+
+    /// How many cycles can pass before the GLUE next tests anything, if the host
+    /// writes no register: display enable holds still, and nothing but the
+    /// counters moves. It may be fewer than it could be, never more.
+    #[must_use]
+    pub fn steady_cycles(&self) -> u32 {
+        let settled = |bits: u8, now: u8| bits == if now & 1 != 0 { 0xFF } else { 0 };
+        let Some(raster) = &self.raster else {
+            return 0;
+        };
+        if !settled(raster.hz50, self.sync >> 1)
+            || !settled(raster.mono, self.resolution >> 1)
+            || !settled(raster.horizontal, raster.horizontal)
+        {
+            return 0;
+        }
+        let position = self.cycle + WINDOW_DELAY;
+        if position > raster.line_cycles {
+            // The last cycles of a line, after its HBL.
+            return 0;
+        }
+        TEST_POSITIONS
+            .into_iter()
+            .find(|&at| at >= position)
+            .map_or(0, |at| u32::from(at - position))
+    }
+
+    /// Advance `cycles`, no more than [`Self::steady_cycles`], exactly as that
+    /// many calls to [`Self::tick`] would, but without offering the video words
+    /// to [`Self::take_fetch`]. The first is at the counter's address before the
+    /// call, and one is due in each cycle divisible by four while display enable
+    /// is on.
+    pub fn run_steady(&mut self, cycles: u32) {
+        debug_assert!(cycles <= self.steady_cycles());
+        if cycles == 0 {
+            return;
+        }
+        let start = u32::from(self.cycle);
+        self.cycle += cycles as u16;
+        let shift = |bits: u32| bits.checked_shl(cycles).unwrap_or(0);
+        self.de_history = if self.display_enable {
+            shift(self.de_history) | !shift(!0)
+        } else {
+            shift(self.de_history)
+        };
+        self.fetch = None;
+        if self.display_enable {
+            let end = start + cycles;
+            let words = end.div_ceil(4) - start.div_ceil(4);
+            // The last cycle's word is still on offer, as it is after a tick.
+            if (end - 1).is_multiple_of(4) {
+                self.fetch = Some((self.video_counter + 2 * (words - 1)) & 0x3F_FFFE);
+            }
+            self.video_counter = (self.video_counter + 2 * words) & 0x3F_FFFE;
+        }
+    }
+
+    /// The address of the next word the MMU will fetch for the display.
+    #[must_use]
+    pub fn video_counter(&self) -> u32 {
+        self.video_counter
+    }
+
+    /// Whether the MMU could fetch the byte at `address` for the display in the
+    /// next `cycles` cycles, if the host writes no register. It may answer true
+    /// for one it would not fetch, never the reverse.
+    #[must_use]
+    pub fn may_fetch(&self, address: u32, cycles: u32) -> bool {
+        // Each logical address has its own byte only when the MMU is set up for
+        // the RAM fitted, and the counter is loaded afresh once a frame.
+        let reloads = self.line + 3 >= self.frame_frequency().lines_per_frame();
+        reloads
+            || self.config != self.matching_config()
+            || address.wrapping_sub(self.video_counter) & 0x3F_FFFF < (cycles / 4 + 1) * 2
     }
 
     /// The state after `self.cycle` cycles of a line on which nothing changed.
